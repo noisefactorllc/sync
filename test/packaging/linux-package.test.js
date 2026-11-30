@@ -95,10 +95,17 @@ test("Linux package verifier refuses an update helper without its archive keyrin
   const root = await mkdtemp(path.join(os.tmpdir(), "sync-package-verify-"));
   try {
     const stage = path.join(root, "stage");
-    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { chmod, mkdir, writeFile } = await import("node:fs/promises");
     for (const directory of ["DEBIAN", "usr/bin", "usr/libexec"]) {
       await mkdir(path.join(stage, directory), { recursive: true });
     }
+    // dpkg-deb refuses to build a package whose control directory mode is
+    // outside 0755..0775, and node's mkdir mode is masked by the caller's
+    // umask (0700 under umask 077), so the fixture would fail on any host
+    // that does not run the runner default umask 022. Set the mode
+    // explicitly: the fixture must build under any umask.
+    await chmod(stage, 0o755);
+    await chmod(path.join(stage, "DEBIAN"), 0o755);
     await writeFile(path.join(stage, "DEBIAN/control"), [
       "Package: noisedeck-sync", "Version: 1.0.0", "Architecture: amd64",
       "Maintainer: Noise Factor <team@noisefactor.io>", "Description: verifier fixture", "",
