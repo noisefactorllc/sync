@@ -3378,35 +3378,13 @@ test("syncd management preserves authentication in a running pairing daemon", as
     control.client.destroy();
     clients.delete(control.client);
   };
-  // This fixture approves every prompt instantly, so the only way a pairing
-  // here can answer pairing_timeout is a runner stall long enough to push the
-  // exchange past the daemon's request or prompt deadline before its next
-  // event-loop poll: environment marginality on a sanitizer build, not a
-  // pairing regression (the deadline conversion itself is what the timeout
-  // and late-approve modes below deliberately test). Ride out that one close
-  // with a bounded retry after the test server's global cooldown; any other
-  // outcome fails unchanged, and the strict paired assertion stays on the
-  // final attempt.
-  const pairRidingDeadlineStalls = async (origin, name) => {
-    for (let attempt = 0; ; ++attempt) {
-      const response = await pairWithDaemon(daemon.ready, origin, name);
-      if (response.type === "paired" || attempt === 2) return response;
-      assert.equal(response.type, "error");
-      assert.equal(
-        response.code,
-        "pairing_timeout",
-        `only a deadline close is retried: ${JSON.stringify(response)}`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
-    }
-  };
   try {
     daemon = await spawnPairingDaemon(storePath, "approve");
-    const revokedPairing = await pairRidingDeadlineStalls(revokedOrigin);
+    const revokedPairing = await pairWithDaemon(daemon.ready, revokedOrigin);
     assert.equal(revokedPairing.type, "paired");
     // The test server uses a one-second global pairing cooldown.
     await new Promise((resolve) => setTimeout(resolve, 1_100));
-    const retainedPairing = await pairRidingDeadlineStalls(retainedOrigin);
+    const retainedPairing = await pairWithDaemon(daemon.ready, retainedOrigin);
     assert.equal(retainedPairing.type, "paired");
     await expectAuthentication(revokedOrigin, revokedPairing.token, "welcome");
     await expectAuthentication(retainedOrigin, retainedPairing.token, "welcome");
