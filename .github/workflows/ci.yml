@@ -240,10 +240,33 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev libjack-jackd2-dev \
-            dpkg-dev file procps jackd2 pipewire pipewire-jack jq
+          set -eu
+          run_apt() {
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              "$@"
+          }
+          attempt=1
+          max_attempts=3
+          while true; do
+            status=0
+            if run_apt update && run_apt install -y --no-install-recommends \
+                build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev libjack-jackd2-dev \
+                dpkg-dev file procps jackd2 pipewire pipewire-jack jq; then
+              break
+            else
+              status=$?
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "apt dependency install failed on attempt $attempt (exit $status)" >&2
+              exit "$status"
+            fi
+            echo "::warning::apt attempt $attempt failed (exit $status); retrying"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
 
       - name: Configure and build
         env:
@@ -323,9 +346,32 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev libjack-jackd2-dev
+          set -eu
+          run_apt() {
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              "$@"
+          }
+          attempt=1
+          max_attempts=3
+          while true; do
+            status=0
+            if run_apt update && run_apt install -y --no-install-recommends \
+                build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev libjack-jackd2-dev; then
+              break
+            else
+              status=$?
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "apt dependency install failed on attempt $attempt (exit $status)" >&2
+              exit "$status"
+            fi
+            echo "::warning::apt attempt $attempt failed (exit $status); retrying"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
 
       - name: Build and test the camera-free ARM64 surface
         run: |
@@ -381,15 +427,38 @@ jobs:
       - name: Install build dependencies and GL runtime (Linux)
         if: runner.os == 'Linux'
         run: |
+          set -eu
           # Runner images carry third-party apt sources whose stale indexes
           # can fail apt-get update; only Ubuntu archives are needed here.
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/sources.list.d/google-chrome.sources
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev \
-            libjack-jackd2-dev xvfb mesa-utils libgl1-mesa-dri libegl1 libxkbcommon-x11-0 \
-            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-randr0 \
-            libxcb-render-util0 libxcb-xinerama0 libxcb-image0
+          run_apt() {
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              "$@"
+          }
+          attempt=1
+          max_attempts=3
+          while true; do
+            status=0
+            if run_apt update && run_apt install -y --no-install-recommends \
+                build-essential cmake ninja-build pkg-config libssl-dev libuv1-dev libasound2-dev \
+                libjack-jackd2-dev xvfb mesa-utils libgl1-mesa-dri libegl1 libxkbcommon-x11-0 \
+                libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-randr0 \
+                libxcb-render-util0 libxcb-xinerama0 libxcb-image0; then
+              break
+            else
+              status=$?
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "apt dependency install failed on attempt $attempt (exit $status)" >&2
+              exit "$status"
+            fi
+            echo "::warning::apt attempt $attempt failed (exit $status); retrying"
+            sleep $((attempt * 10))
+            attempt=$((attempt + 1))
+          done
 
       - name: Install build dependencies (Windows)
         if: runner.os == 'Windows'
