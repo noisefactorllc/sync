@@ -932,6 +932,69 @@ test("native audio transport preserves 1, 2, 8, and 32 ordered float32 channels"
   }
 });
 
+test("an invalid audio request does not destroy a healthy capture", async () => {
+  const daemon = await spawnDaemon({ executable: AUDIO_TEST_SERVER, arguments: [] });
+  let control;
+  try {
+    control = await authenticateControl(
+      daemon.ready, "http://127.0.0.1:8000", "audio-test-token",
+    );
+    assert.equal((await control.client.nextJson("audio invalid-request welcome")).type, "welcome");
+
+    control.client.sendJson({ type: "openAudioSource", sourceId: "audio_2" });
+    assert.equal((await control.client.nextJson("healthy capture opened")).type,
+                 "audioSourceOpened");
+
+    // A read naming a different source id is an invalid request. It must
+    // answer the bounded error and leave the healthy capture untouched.
+    control.client.sendJson({ type: "readAudioSource", sourceId: "audio_8" });
+    const wrongRead = await control.client.nextJson("wrong-source read rejection");
+    assert.equal(wrongRead.type, "error");
+    assert.equal(wrongRead.code, "audio_unavailable");
+
+    // A second open while a capture is healthy is an invalid request too. A
+    // success here proves the wrong-source read destroyed the healthy capture.
+    control.client.sendJson({ type: "openAudioSource", sourceId: "audio_1" });
+    const secondOpen = await control.client.nextJson("second-open rejection");
+    assert.equal(secondOpen.type, "error",
+                 "a second open must be rejected while a healthy capture is open");
+    assert.equal(secondOpen.code, "audio_unavailable");
+
+    // A close naming a different source id is an invalid request as well.
+    control.client.sendJson({ type: "closeAudioSource", sourceId: "audio_8" });
+    const wrongClose = await control.client.nextJson("wrong-source close rejection");
+    assert.equal(wrongClose.type, "error");
+    assert.equal(wrongClose.code, "audio_unavailable");
+
+    // The healthy capture survived every invalid request: it is still
+    // active, still serves reads as audio packets, and still closes.
+    control.client.sendJson({ type: "listAudioSources" });
+    const listed = await control.client.nextJson("post-rejection status");
+    assert.equal(listed.type, "audioSources");
+    assert.equal(listed.sources.find((source) => source.id === "audio_active")?.name,
+                 "1", "invalid requests keep the healthy capture active");
+
+    control.client.sendJson({ type: "readAudioSource", sourceId: "audio_2" });
+    const packet = await control.client.nextFrame("healthy read after rejections");
+    assert.equal(packet.opcode, 0x2, "the healthy capture still answers reads with audio");
+    assert.ok(packet.payload.length > 0);
+
+    control.client.sendJson({ type: "closeAudioSource", sourceId: "audio_2" });
+    assert.deepEqual(await control.client.nextJson("healthy close after rejections"), {
+      type: "audioSourceClosed",
+      id: "audio_2",
+    });
+
+    control.client.sendJson({ type: "listAudioSources" });
+    const closed = await control.client.nextJson("post-close status");
+    assert.equal(closed.type, "audioSources");
+    assert.equal(closed.sources.find((source) => source.id === "audio_active")?.name, "0");
+  } finally {
+    control?.client.destroy();
+    await stopDaemon(daemon.child, daemon.stderr, daemon.stdout, daemon.ready);
+  }
+});
+
 test("native audio close during a slow open releases the connection-owned capture", async () => {
   const daemon = await spawnDaemon({ executable: AUDIO_TEST_SERVER, arguments: [] });
   let opening;

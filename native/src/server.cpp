@@ -1936,6 +1936,15 @@ class Server {
     std::vector<std::byte> binary;
   };
 
+  // A request the protocol rejects (a second open, a read or close naming a
+  // source this connection does not have open). Throwing this must never
+  // retire capture state: the capture is healthy, and only a driver failure
+  // may destroy it. The generic catch below conflated the two, so a single
+  // invalid request silently tore down a working capture.
+  struct AudioRequestError final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
   static void run_audio_work(AudioWork &job) {
     auto &owner = *job.connection;
     try {
@@ -1950,7 +1959,8 @@ class Server {
         job.text = control::encode_audio_sources(job.backend->sources());
         break;
       case control::MessageType::OpenAudioSource:
-        if (owner.audio_capture) throw std::runtime_error("Close the current audio source first");
+        if (owner.audio_capture)
+          throw AudioRequestError("Close the current audio source first");
         owner.audio_capture = job.backend->open(job.source_id);
         if (!owner.audio_capture) throw std::runtime_error("Audio source could not be opened");
         owner.audio_source_id = job.source_id;
@@ -1958,18 +1968,24 @@ class Server {
         break;
       case control::MessageType::ReadAudioSource:
         if (!owner.audio_capture || owner.audio_source_id != job.source_id)
-          throw std::runtime_error("Audio source is not open on this connection");
+          throw AudioRequestError("Audio source is not open on this connection");
         job.binary = audio::encode_packet(owner.audio_capture->read());
         break;
       case control::MessageType::CloseAudioSource:
         if (owner.audio_source_id != job.source_id)
-          throw std::runtime_error("Audio source is not owned by this connection");
+          throw AudioRequestError("Audio source is not owned by this connection");
         owner.audio_capture.reset();
         owner.audio_source_id.clear();
         job.text = control::encode_audio_closed(job.source_id);
         break;
       default: break;
       }
+    } catch (const AudioRequestError &) {
+      // Invalid request: the capture keeps its exact state, so a healthy
+      // capture survives. Driver messages can include paths and are
+      // unbounded. Use a bounded protocol error; the app must never
+      // substitute a different device.
+      job.text = control::encode_error("audio_unavailable", "Audio source unavailable, busy, disconnected, or permission denied");
     } catch (const std::exception &) {
       if (job.type == control::MessageType::OpenAudioSource) {
         owner.audio_capture.reset();
