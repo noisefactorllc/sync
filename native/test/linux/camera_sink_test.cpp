@@ -82,6 +82,21 @@ std::uint64_t controlled_clock_ms() noexcept {
           .count());
 }
 
+// Paced-clock harness for the live-write schedule regression. The test owns
+// this fake monotonic clock; a ticker thread advances it by exactly one
+// tenth of the real time that passed since its previous tick, and
+// write_frame consumes scripted fake time, so the writer's wait_for
+// durations line up with the fake timeline it reads. Running the fake
+// timeline ten times slower than the real one divides scheduler noise
+// from a loaded shared host by ten in fake units, which keeps that noise
+// far inside the regression's margins.
+std::atomic<std::uint64_t> paced_clock_now_us{10'000'000};
+std::atomic<bool> paced_clock_running{false};
+
+std::uint64_t paced_clock_ms() noexcept {
+  return paced_clock_now_us.load(std::memory_order_relaxed) / 1000U;
+}
+
 class DeviceOps final : public camera::LinuxCameraDeviceOps {
  public:
   DeviceOps() {
@@ -135,6 +150,15 @@ class DeviceOps final : public camera::LinuxCameraDeviceOps {
       -> std::pair<std::ptrdiff_t, std::int32_t> override {
     std::unique_lock lock(mutex);
     ++write_calls;
+    if (paced) {
+      // Record the scheduled start on the fake timeline, then consume the
+      // scripted write duration so the writer's completion reading includes
+      // it, exactly as a real device write would.
+      write_start_ms.push_back(
+          paced_clock_now_us.load(std::memory_order_relaxed) / 1000U);
+      paced_clock_now_us.fetch_add(write_duration_ms * 1000U,
+                                   std::memory_order_relaxed);
+    }
     if (hold_first && write_calls == 1) {
       first_entered = true;
       condition.notify_all();
@@ -166,6 +190,10 @@ class DeviceOps final : public camera::LinuxCameraDeviceOps {
     return condition.wait_for(lock, std::chrono::seconds(3),
                               [&] { return write_calls >= count; });
   }
+  std::vector<std::uint64_t> copy_write_starts() {
+    std::lock_guard lock(mutex);
+    return write_start_ms;
+  }
   void release() {
     std::lock_guard lock(mutex);
     release_first = true;
@@ -182,6 +210,9 @@ class DeviceOps final : public camera::LinuxCameraDeviceOps {
   bool hold_first = false;
   bool first_entered = false;
   bool release_first = false;
+  bool paced = false;
+  std::uint64_t write_duration_ms = 0;
+  std::vector<std::uint64_t> write_start_ms;
   int next_descriptor = 20;
   unsigned open_calls = 0;
   unsigned write_calls = 0;
@@ -758,4 +789,67 @@ SYNC_TEST(linux_camera_sink_close_scrub_cannot_validate_a_frame_for_a_paused_rea
   SYNC_REQUIRE(all_zero);
   struct stat st{};
   SYNC_REQUIRE(::stat(shm_file.c_str(), &st) != 0);
+}
+
+// Live writes must follow one absolute 60 FPS slot grid. A deadline set 17 ms
+// after each write's completion makes every period write_time + 17 ms, so a
+// 5 ms device write paces at 22 ms (about 45 FPS) and drifts by the write
+// duration per frame. On the absolute grid the same 5 ms write starts at the
+// 16.67 ms slot boundaries: the schedule skips overdue slots after an
+// overrun instead of shifting.
+SYNC_TEST(linux_camera_sink_paces_live_writes_on_an_absolute_60fps_grid) {
+  paced_clock_now_us.store(10'000'000, std::memory_order_relaxed);
+  paced_clock_running.store(true, std::memory_order_relaxed);
+  std::thread ticker([] {
+    auto last = std::chrono::steady_clock::now();
+    while (paced_clock_running.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::microseconds(250));
+      const auto now = std::chrono::steady_clock::now();
+      const std::uint64_t real_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(now - last)
+              .count());
+      paced_clock_now_us.fetch_add(real_us / 10U, std::memory_order_relaxed);
+      last = now;
+    }
+  });
+
+  DeviceOps operations;
+  operations.paced = true;
+  operations.write_duration_ms = 5;  // each device write consumes 5 fake ms
+
+  constexpr unsigned kExpectedWrites = 24;
+  std::vector<std::uint64_t> starts;
+  {
+    camera::LinuxCameraSink sink({.device_operations = &operations,
+                                  .clock_ms = paced_clock_ms});
+    SYNC_REQUIRE(sink.available());
+    SYNC_REQUIRE(sink.healthy());
+
+    const auto bytes = frame(std::byte{0x21});
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (operations.copy_write_starts().size() < kExpectedWrites &&
+           std::chrono::steady_clock::now() < deadline) {
+      (void)sink.submit(sink_frame(bytes));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    starts = operations.copy_write_starts();
+  }
+  paced_clock_running.store(false, std::memory_order_relaxed);
+  ticker.join();
+
+  SYNC_REQUIRE(starts.size() >= kExpectedWrites);
+  const std::uint64_t span = starts.back() - starts.front();
+  const double mean_period =
+      static_cast<double>(span) / static_cast<double>(starts.size() - 1);
+  // The completion-relative deadline produces write_duration + 17 ms = 22 ms
+  // per frame here (about 45 FPS). The absolute 60 FPS grid produces the
+  // 16.667 ms slot period. The mean period over the whole run is the
+  // discriminator: a loaded host cannot push a 16.667 ms grid mean past
+  // 19.0 ms (it would need sustained stalls, and the one-tenth fake-clock
+  // rate plus the run length absorb the stalls a test host does produce),
+  // while the completion-relative deadline sits at 22 ms and fails. A mean
+  // below 14.5 ms would mean the grid is not pacing at all.
+  SYNC_REQUIRE(mean_period <= 19.0);
+  SYNC_REQUIRE(mean_period >= 14.5);
 }

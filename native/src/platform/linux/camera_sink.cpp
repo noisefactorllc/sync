@@ -115,8 +115,30 @@ struct LinuxCameraSink::Impl {
   CameraRelayPolicy relay;
   std::uint64_t started_ms = 0;
   std::uint64_t next_live_ms = 0;
+  // Live writes follow one absolute 60 FPS slot grid anchored at the first
+  // live write. A completion-relative deadline delivers below 60 FPS by
+  // exactly the write duration per frame, because each period becomes
+  // write_time + interval instead of the interval alone.
+  bool live_schedule_active = false;
+  std::uint64_t live_anchor_ms = 0;
+  std::uint64_t live_slot_index = 0;
   unsigned consecutive_failures = 0;
   std::uint64_t reopen_delay_ms = 100;
+
+  // Slot k of the grid falls at anchor + k * (1000/60) ms. The 50/3 form
+  // keeps the integer grid exact: deadlines 0, 16, 33, 50, ... average the
+  // 16.667 ms slot period over time with no accumulated drift.
+  [[nodiscard]] std::uint64_t live_slot_deadline_ms(
+      std::uint64_t slot) const noexcept {
+    return live_anchor_ms + (slot * 50ULL) / 3ULL;
+  }
+
+  void reset_live_schedule() noexcept {
+    live_schedule_active = false;
+    live_anchor_ms = 0;
+    live_slot_index = 0;
+    next_live_ms = 0;
+  }
 
   std::string ring_path;
   int ring_fd = -1;
@@ -306,6 +328,9 @@ struct LinuxCameraSink::Impl {
     publish_health(false, CameraSinkUnavailableReason::DeviceWriteFailed,
                    status);
     reopen_delay_ms = 100;
+    // The pre-loss grid no longer measures anything: re-anchor at the next
+    // live write after recovery.
+    reset_live_schedule();
   }
 
   void handle_write_result(std::pair<std::ptrdiff_t, std::int32_t> result,
@@ -354,6 +379,8 @@ struct LinuxCameraSink::Impl {
       publish_health(true, CameraSinkUnavailableReason::None, 0);
       consecutive_failures = 0;
       reopen_delay_ms = 100;
+      // The outage consumed the old grid; the recovered writer re-anchors.
+      reset_live_schedule();
       return;
     }
     if (opened.descriptor >= 0) operations.close_descriptor(opened.descriptor);
@@ -378,6 +405,12 @@ struct LinuxCameraSink::Impl {
       }
       const std::uint64_t now = clock();
       if (queued != slots.size()) {
+        if (!live_schedule_active) {
+          live_schedule_active = true;
+          live_anchor_ms = now;
+          live_slot_index = 0;
+          next_live_ms = now;
+        }
         if (now < next_live_ms) {
           condition.wait_for(lock,
                              std::chrono::milliseconds(next_live_ms - now),
@@ -392,7 +425,21 @@ struct LinuxCameraSink::Impl {
         const std::uint64_t completed = clock();
         lock.lock();
         slots[queued].state = SlotState::Free;
-        next_live_ms = completed + 17;
+        // Advance one absolute 60 FPS grid: the next write is due at the
+        // first slot deadline strictly after this write's completion. A
+        // write that overran its slot skips the overdue slots instead of
+        // shifting the whole schedule by the overrun.
+        std::uint64_t next_slot = live_slot_index + 1;
+        if (completed > live_anchor_ms) {
+          const std::uint64_t elapsed = completed - live_anchor_ms;
+          const std::uint64_t first_after_completion =
+              (elapsed * 3ULL) / 50ULL + 1ULL;
+          if (first_after_completion > next_slot) {
+            next_slot = first_after_completion;
+          }
+        }
+        live_slot_index = next_slot;
+        next_live_ms = live_slot_deadline_ms(next_slot);
         handle_write_result(result, format.size_image, false, completed);
         condition.notify_all();
         continue;
