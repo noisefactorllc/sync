@@ -855,13 +855,6 @@ SYNC_TEST(linux_camera_sink_paces_live_writes_on_an_absolute_60fps_grid) {
   SYNC_REQUIRE(mean_period >= 14.5);
 }
 
-// A device write that consumes a full slot period completes exactly at the
-// next slot's truncated deadline (slot 1 falls at anchor + 16 whole ms).
-// That completion has overrun its slot, so the schedule must skip the
-// consumed deadline and leave the recovery gap to the following slot. A
-// selection that reads only the real-valued grid re-selects the slot whose
-// truncated deadline equals the completion and starts the next write
-// immediately with no gap.
 SYNC_TEST(linux_camera_sink_skips_a_slot_consumed_by_a_boundary_overrun) {
   paced_clock_now_us.store(10'000'000, std::memory_order_relaxed);
   paced_clock_running.store(true, std::memory_order_relaxed);
@@ -880,8 +873,6 @@ SYNC_TEST(linux_camera_sink_skips_a_slot_consumed_by_a_boundary_overrun) {
 
   DeviceOps operations;
   operations.paced = true;
-  // Each write consumes one full slot period of the truncated grid, so each
-  // completion lands exactly on the next slot's deadline.
   operations.write_duration_ms = 16;
 
   constexpr unsigned kExpectedWrites = 12;
@@ -911,14 +902,5 @@ SYNC_TEST(linux_camera_sink_skips_a_slot_consumed_by_a_boundary_overrun) {
     const std::uint64_t gap = starts[index] - starts[index - 1];
     if (gap < smallest_gap) smallest_gap = gap;
   }
-  // A write that consumed a whole slot must never hand its completion
-  // straight to the next device write: the next fire is at the truncated
-  // deadline of a strictly later slot, one whole millisecond or more after
-  // the completion. The fake clock is monotonic, so a real host stall only
-  // widens a recorded gap; only a schedule that fires before a strictly
-  // later slot deadline can shrink one, which makes this lower bound the
-  // load-immune discriminator. Progress is guarded separately: the run
-  // must reach its write count inside the deadline above, so a schedule
-  // that stalls or skips without bound fails there instead.
   SYNC_REQUIRE(smallest_gap >= 17);
 }

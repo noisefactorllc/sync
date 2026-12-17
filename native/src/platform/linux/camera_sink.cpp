@@ -432,13 +432,6 @@ struct LinuxCameraSink::Impl {
         std::uint64_t next_slot = live_slot_index + 1;
         if (completed > live_anchor_ms) {
           const std::uint64_t elapsed = completed - live_anchor_ms;
-          // Slot k's deadline truncates to (k * 50) / 3 whole ms, so the
-          // first deadline strictly after the completion is the smallest
-          // k with (k * 50) / 3 > elapsed, that is k * 50 at or beyond
-          // 3 * (elapsed + 1). Counting the real-valued grid instead
-          // re-selects a slot whose truncated deadline the completion
-          // already reached, and the next write starts immediately with
-          // no recovery gap.
           const std::uint64_t first_after_completion =
               (3ULL * (elapsed + 1ULL) + 49ULL) / 50ULL;
           if (first_after_completion > next_slot) {
