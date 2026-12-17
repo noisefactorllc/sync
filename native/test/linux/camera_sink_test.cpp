@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -852,4 +853,72 @@ SYNC_TEST(linux_camera_sink_paces_live_writes_on_an_absolute_60fps_grid) {
   // below 14.5 ms would mean the grid is not pacing at all.
   SYNC_REQUIRE(mean_period <= 19.0);
   SYNC_REQUIRE(mean_period >= 14.5);
+}
+
+// A device write that consumes a full slot period completes exactly at the
+// next slot's truncated deadline (slot 1 falls at anchor + 16 whole ms).
+// That completion has overrun its slot, so the schedule must skip the
+// consumed deadline and leave the recovery gap to the following slot. A
+// selection that reads only the real-valued grid re-selects the slot whose
+// truncated deadline equals the completion and starts the next write
+// immediately with no gap.
+SYNC_TEST(linux_camera_sink_skips_a_slot_consumed_by_a_boundary_overrun) {
+  paced_clock_now_us.store(10'000'000, std::memory_order_relaxed);
+  paced_clock_running.store(true, std::memory_order_relaxed);
+  std::thread ticker([] {
+    auto last = std::chrono::steady_clock::now();
+    while (paced_clock_running.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::microseconds(250));
+      const auto now = std::chrono::steady_clock::now();
+      const std::uint64_t real_us = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(now - last)
+              .count());
+      paced_clock_now_us.fetch_add(real_us / 10U, std::memory_order_relaxed);
+      last = now;
+    }
+  });
+
+  DeviceOps operations;
+  operations.paced = true;
+  // Each write consumes one full slot period of the truncated grid, so each
+  // completion lands exactly on the next slot's deadline.
+  operations.write_duration_ms = 16;
+
+  constexpr unsigned kExpectedWrites = 12;
+  std::vector<std::uint64_t> starts;
+  {
+    camera::LinuxCameraSink sink({.device_operations = &operations,
+                                  .clock_ms = paced_clock_ms});
+    SYNC_REQUIRE(sink.available());
+    SYNC_REQUIRE(sink.healthy());
+
+    const auto bytes = frame(std::byte{0x43});
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (operations.copy_write_starts().size() < kExpectedWrites &&
+           std::chrono::steady_clock::now() < deadline) {
+      (void)sink.submit(sink_frame(bytes));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    starts = operations.copy_write_starts();
+  }
+  paced_clock_running.store(false, std::memory_order_relaxed);
+  ticker.join();
+
+  SYNC_REQUIRE(starts.size() >= kExpectedWrites);
+  std::uint64_t smallest_gap = std::numeric_limits<std::uint64_t>::max();
+  for (std::size_t index = 1; index < starts.size(); ++index) {
+    const std::uint64_t gap = starts[index] - starts[index - 1];
+    if (gap < smallest_gap) smallest_gap = gap;
+  }
+  // A write that consumed a whole slot must never hand its completion
+  // straight to the next device write: the next fire is at the truncated
+  // deadline of a strictly later slot, one whole millisecond or more after
+  // the completion. The fake clock is monotonic, so a real host stall only
+  // widens a recorded gap; only a schedule that fires before a strictly
+  // later slot deadline can shrink one, which makes this lower bound the
+  // load-immune discriminator. Progress is guarded separately: the run
+  // must reach its write count inside the deadline above, so a schedule
+  // that stalls or skips without bound fails there instead.
+  SYNC_REQUIRE(smallest_gap >= 17);
 }
