@@ -611,6 +611,28 @@ test('negative control: missed wall-clock production fails despite a contiguous 
   assert.equal(verdictFor(null, audio).qualified, false);
 });
 
+test('negative control: production at the former 99% floor still fails', () => {
+  // The audio contract requires zero drops and underruns: 99 of 100
+  // packets leave 480 of the window's 48,000 frames unproduced, and
+  // that shortfall must fail even though it sits exactly at the
+  // delivery target the video path uses.
+  const packets = [];
+  for (let index = 0; index < 99; index += 1) {
+    packets.push(verifyTonesPacket(makeTonesPacket({ firstFrame: index * 480, frames: 480 })));
+  }
+  const audio = evaluateAudio({
+    packets,
+    production: { windowMs: 1000, totalFrames: 99 * 480 },
+    ranAudio: true,
+  });
+  const production = audio.criteria.find((item) => item.name === 'wall_clock_production');
+  assert.equal(production.status, 'fail');
+  assert.ok(production.measured.ratio >= 0.99);
+  assert.ok(production.measured.ratio < 1);
+  assert.equal(audio.criteria.find((item) => item.name === 'cursor_continuity').status, 'pass');
+  assert.equal(verdictFor(null, audio).qualified, false);
+});
+
 test('audio paths that ran without evidence fail rather than pass silently', () => {
   const ranWithoutPackets = evaluateAudio({ packets: [], ranAudio: true });
   assert.ok(failedNames(ranWithoutPackets).includes('audio_ledger'));

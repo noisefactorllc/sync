@@ -30,13 +30,12 @@ export const VERDICT_SCHEMA = 'sync-combined-qualification-verdict-v1';
 
 // The 99% unique-delivery target of the acceptance contract.
 export const DELIVERY_FRACTION_MIN = 0.99;
-// Wall-clock audio production floor: deliberately missed production time
+// Wall-clock audio production is exact: docs/audio-input.md requires zero
+// audio ring drops and underruns, so the produced frames must cover the
+// entire steady-state window. Any shortfall is missed production time and
 // fails source-rate acceptance even when every submitted sample is
-// contiguous (SYNC-CR-022). The floor shares the 99% target so a stalled
-// producer is caught once it misses more than 1% of the window; misses
-// smaller than that are below the measurement floor and are reported, not
-// detected.
-export const PRODUCTION_RATIO_MIN = 0.99;
+// contiguous (SYNC-CR-022). The 99% delivery target is the video
+// contract's floor and never applies to audio production.
 // The native fixture synthesizes float32 sines; the reference is computed
 // in double here, so float32 rounding dominates the residual.
 export const TONE_TOLERANCE = 1e-4;
@@ -632,10 +631,11 @@ export function evaluateAudio({ packets, production, fixture = AUDIO_SOURCES.aud
     const ratio = produced / expectedFrames;
     criteria.push(criterion(
       'wall_clock_production',
-      ratio >= PRODUCTION_RATIO_MIN ? 'pass' : 'fail',
+      ratio >= 1 ? 'pass' : 'fail',
       `${produced} sample frames read over the run's ${production.windowMs.toFixed(0)} ms steady-state window`
-        + ` = ${(ratio * 100).toFixed(3)}% of the ${(PRODUCTION_RATIO_MIN * 100).toFixed(0)}% source-rate floor`
-        + ' (startup and tail underproduction count; a contiguous cursor cannot substitute for this ledger)',
+        + ` = ${(ratio * 100).toFixed(3)}% of the window's ${(Math.round(expectedFrames)).toLocaleString('en-US')} expected frames`
+        + ' (audio requires complete production: any missed wall-clock time fails the zero-drops-and-underruns contract)'
+        + '; startup and tail underproduction count; a contiguous cursor cannot substitute for this ledger',
       { produced, expectedFrames: Math.round(expectedFrames), ratio: Number(ratio.toFixed(5)) },
     ));
   } else {
