@@ -103,16 +103,25 @@ auto FrameRingWriter::write_with(DirectWriter writer, void* context,
 auto FrameRingWriter::write(std::span<const std::byte> bgra, std::size_t row_stride,
                             std::uint64_t presentation_time_us) noexcept -> bool {
   if (header_ == nullptr) return false;
-  if (row_stride != static_cast<std::size_t>(kCanvas.width) * kBytesPerPixel) return false;
-  if (bgra.size() < kFrameRingSlotBytes) return false;
+  const std::size_t stride = static_cast<std::size_t>(kCanvas.width) * kBytesPerPixel;
+  if (row_stride < stride || bgra.size() / kCanvas.height < row_stride) return false;
 
   struct CopyContext {
     std::span<const std::byte> source;
-  } context{bgra};
+    std::size_t row_stride;
+  } context{bgra, row_stride};
 
-  const auto copy = [](void* ctx, std::span<std::byte> dest, std::size_t /*stride*/) noexcept -> bool {
+  const auto copy = [](void* ctx, std::span<std::byte> dest, std::size_t destination_stride) noexcept -> bool {
     const auto& c = *static_cast<const CopyContext*>(ctx);
-    std::memcpy(dest.data(), c.source.data(), kFrameRingSlotBytes);
+    if (c.row_stride == destination_stride) {
+      std::memcpy(dest.data(), c.source.data(), kFrameRingSlotBytes);
+      return true;
+    }
+    for (std::uint32_t row = 0; row < kCanvas.height; ++row) {
+      std::memcpy(dest.data() + static_cast<std::size_t>(row) * destination_stride,
+                  c.source.data() + static_cast<std::size_t>(row) * c.row_stride,
+                  destination_stride);
+    }
     return true;
   };
 

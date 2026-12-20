@@ -95,6 +95,35 @@ SYNC_TEST(a_written_frame_reads_back_intact) {
   SYNC_REQUIRE(std::memcmp(out.data(), frame.data(), frame.size()) == 0);
 }
 
+SYNC_TEST(a_padded_source_stride_publishes_only_the_canvas_rows) {
+  std::vector<std::byte> mapping(frame_ring_bytes());
+  FrameRingWriter writer(mapping);
+  const std::size_t padded_stride = kStride + 64;
+  std::vector<std::byte> padded(padded_stride * kCanvas.height, std::byte{0xEE});
+  for (std::uint32_t row = 0; row < kCanvas.height; ++row) {
+    for (std::size_t column = 0; column < kStride; ++column) {
+      padded[static_cast<std::size_t>(row) * padded_stride + column] =
+          static_cast<std::byte>((row + column) & 0xFFU);
+    }
+  }
+  SYNC_REQUIRE(writer.write(padded, padded_stride, 4321));
+  const FrameRingReader reader(mapping);
+  SYNC_REQUIRE(reader.newest_sequence() == 1);
+  std::vector<std::byte> out(kFrameRingSlotBytes);
+  std::uint64_t presentation = 0;
+  SYNC_REQUIRE(reader.read(out, kStride, presentation));
+  SYNC_REQUIRE(presentation == 4321);
+  for (std::uint32_t row = 0; row < kCanvas.height; ++row) {
+    SYNC_REQUIRE(std::memcmp(out.data() + static_cast<std::size_t>(row) * kStride,
+                             padded.data() + static_cast<std::size_t>(row) * padded_stride,
+                             kStride) == 0);
+  }
+
+  std::vector<std::byte> truncated(padded_stride * (kCanvas.height - 1));
+  SYNC_REQUIRE(!writer.write(truncated, padded_stride, 1));
+  SYNC_REQUIRE(!writer.write(padded, kStride - 4, 1));
+}
+
 SYNC_TEST(the_reader_always_sees_the_newest_frame) {
   std::vector<std::byte> mapping(frame_ring_bytes());
   FrameRingWriter writer(mapping);

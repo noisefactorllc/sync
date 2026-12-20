@@ -437,6 +437,50 @@ SYNC_TEST(linux_camera_sink_survives_asymmetric_v4l2_disconnect_while_shm_consum
   SYNC_REQUIRE(operations.open_calls >= 2);
 }
 
+SYNC_TEST(linux_camera_sink_publishes_a_padded_source_to_shared_memory_row_by_row) {
+  const auto shm_file = test_temp_path();
+  DeviceOps operations;
+  noisefactor::sync::DaemonMetrics metrics;
+  HealthObserver health;
+  camera::LinuxCameraSink sink({
+      .shm_path = shm_file,
+      .enable_shm = true,
+      .device_operations = &operations,
+      .metrics = &metrics,
+      .clock_ms = controlled_clock_ms,
+      .health_changed = HealthObserver::changed,
+      .health_context = &health,
+  });
+  SYNC_REQUIRE(sink.available());
+  PosixShmReaderMapping shm(shm_file);
+  SYNC_REQUIRE(shm.valid());
+  camera::FrameRingReader reader(shm.mapping());
+  reader.record_demand(camera::camera_clock_us());
+
+  const std::size_t packed_stride = static_cast<std::size_t>(camera::kCanvas.width) * 4U;
+  const std::size_t padded_stride = packed_stride + 64U;
+  const auto packed = frame(std::byte{0x2A});
+  std::vector<std::byte> padded(padded_stride * camera::kCanvas.height, std::byte{0xEE});
+  for (std::uint32_t row = 0; row < camera::kCanvas.height; ++row) {
+    std::memcpy(padded.data() + static_cast<std::size_t>(row) * padded_stride,
+                packed.data() + static_cast<std::size_t>(row) * packed_stride, packed_stride);
+  }
+  const camera::CameraSinkFrame padded_frame{
+      .width = camera::kCanvas.width,
+      .height = camera::kCanvas.height,
+      .row_stride = padded_stride,
+      .bgra = padded,
+      .presentation_time_us = 7,
+  };
+  SYNC_REQUIRE(sink.submit(padded_frame) == camera::CameraSinkSubmit::Accepted);
+  std::vector<std::byte> read_buf(packed_stride * camera::kCanvas.height);
+  std::uint64_t presentation = 0;
+  SYNC_REQUIRE(reader.read(read_buf, packed_stride, presentation));
+  SYNC_REQUIRE(presentation == 7);
+  SYNC_REQUIRE(std::memcmp(read_buf.data(), packed.data(), packed.size()) == 0);
+  SYNC_REQUIRE(operations.wait_for_writes(1));
+}
+
 SYNC_TEST(linux_camera_sink_survives_asymmetric_shm_disconnect_while_v4l2_consumer_remains_active) {
   const auto shm_file = test_temp_path();
   DeviceOps operations;
